@@ -128,13 +128,20 @@ fn run() -> Result<(), String> {
         luts.extend((0..4097).map(|i| isp::crf(&model.cam, k, i as f64 / 4096.0) as f32));
     }
     // Decode and encode are CPU work; at most 4 frames of 24 MP in flight.
-    let engine = Mutex::new(engine);
+    // The lock is for the GPU alone. The CPU rung is itself a rayon loop, and a
+    // worker waiting inside it may steal the next photo and ask for a lock it
+    // already holds, which hangs the run.
+    let gpu = matches!(engine, engine::Engine::Gpu(_)).then(|| Mutex::new(engine));
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|e| e.to_string())?;
     pool.install(|| {
         images.par_iter().enumerate().try_for_each(|(f, p)| -> Result<(), String> {
             let img = image::DynamicImage::ImageRgb8(io::decode_full(p)?).into_rgba8();
             let (w, h) = img.dimensions();
-            let px = engine.lock().map_err(|e| e.to_string())?.correct(img.as_raw(), w, h, &model.frames[f], &model.cam, a.vignette, &luts, shoulder);
+            let (raw, frame) = (img.as_raw(), &model.frames[f]);
+            let px = match &gpu {
+                Some(g) => g.lock().map_err(|e| e.to_string())?.correct(raw, w, h, frame, &model.cam, a.vignette, &luts, shoulder),
+                None => engine::Engine::Cpu.correct(raw, w, h, frame, &model.cam, a.vignette, &luts, shoulder),
+            };
             drop(img);
             let mut name = p.file_stem().unwrap_or_default().to_os_string();
             name.push(".jpg");
